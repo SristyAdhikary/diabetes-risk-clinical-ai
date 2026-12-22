@@ -1,9 +1,17 @@
-import joblib
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score
+from sklearn.model_selection import GridSearchCV, train_test_split
+from sklearn.naive_bayes import GaussianNB
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
+from sklearn.tree import DecisionTreeClassifier
 
 st.set_page_config(
     page_title="DiabeScreen AI — Clinical Risk Dashboard",
@@ -52,8 +60,88 @@ st.markdown("""
 
 
 @st.cache_resource
-def load_bundle():
-    return joblib.load("diabetes_bundle.pkl")
+def train_bundle():
+    """Train all 5 models cleanly from CSV (immune to pickle / sklearn version mismatches)."""
+    columns = [
+        "Pregnancies", "Glucose", "BloodPressure", "SkinThickness",
+        "Insulin", "BMI", "DiabetesPedigreeFunction", "Age", "Outcome"
+    ]
+    df = pd.read_csv("pima-indians-diabetes.csv", names=columns)
+
+    # Replace impossible zeros with NaN
+    zero_cols = ["Glucose", "BloodPressure", "SkinThickness", "Insulin", "BMI"]
+    df[zero_cols] = df[zero_cols].replace(0, np.nan)
+
+    X = df.drop(columns=["Outcome"])
+    y = df["Outcome"]
+
+    # Split BEFORE imputing & scaling (prevents data leakage)
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42, stratify=y
+    )
+
+    imputer = SimpleImputer(strategy="median")
+    X_train_imp = imputer.fit_transform(X_train)
+    X_test_imp = imputer.transform(X_test)
+
+    scaler = StandardScaler()
+    X_train_sc = scaler.fit_transform(X_train_imp)
+    X_test_sc = scaler.transform(X_test_imp)
+
+    # 5-Fold Cross-Validation Tuning
+    knn_params = {"n_neighbors": list(range(1, 31))}
+    knn_grid = GridSearchCV(KNeighborsClassifier(), knn_params, cv=5, scoring="accuracy")
+    knn_grid.fit(X_train_sc, y_train)
+    best_k = int(knn_grid.best_params_["n_neighbors"])
+
+    dt_params = {"max_depth": list(range(1, 15))}
+    dt_grid = GridSearchCV(DecisionTreeClassifier(random_state=42), dt_params, cv=5, scoring="accuracy")
+    dt_grid.fit(X_train_sc, y_train)
+    best_depth = int(dt_grid.best_params_["max_depth"])
+
+    models = {
+        "Gaussian Naive Bayes": GaussianNB(),
+        "KNN": KNeighborsClassifier(n_neighbors=best_k),
+        "SVM": SVC(probability=True, random_state=42),
+        "Logistic Regression": LogisticRegression(random_state=42),
+        "Decision Tree": DecisionTreeClassifier(max_depth=best_depth, random_state=42),
+    }
+
+    metrics = {}
+    cms = {}
+    for name, model in models.items():
+        model.fit(X_train_sc, y_train)
+        y_pred = model.predict(X_test_sc)
+        train_acc = float(model.score(X_train_sc, y_train))
+        test_acc = float(accuracy_score(y_test, y_pred))
+        metrics[name] = {
+            "Train Accuracy": round(train_acc, 4),
+            "Test Accuracy": round(test_acc, 4),
+            "Precision": round(float(precision_score(y_test, y_pred)), 4),
+            "Recall": round(float(recall_score(y_test, y_pred)), 4),
+            "F1 Score": round(float(f1_score(y_test, y_pred)), 4),
+            "Overfit Gap": round(abs(train_acc - test_acc), 4),
+        }
+        cms[name] = confusion_matrix(y_test, y_pred).tolist()
+
+    return {
+        "features": list(X.columns),
+        "medians": dict(zip(X.columns, imputer.statistics_)),
+        "scaler": scaler,
+        "models": models,
+        "metrics": metrics,
+        "confusion_matrices": cms,
+        "best_k": best_k,
+        "best_depth": best_depth,
+        "knn_cv": {
+            "k": knn_params["n_neighbors"],
+            "scores": [round(float(s), 4) for s in knn_grid.cv_results_["mean_test_score"]],
+        },
+        "dt_cv": {
+            "depth": dt_params["max_depth"],
+            "scores": [round(float(s), 4) for s in dt_grid.cv_results_["mean_test_score"]],
+        },
+    }
 
 
 def parse_and_validate(raw_values):
@@ -97,7 +185,7 @@ def parse_and_validate(raw_values):
     return parsed, errors
 
 
-bundle = load_bundle()
+bundle = train_bundle()
 models = bundle["models"]
 metrics_df = (
     pd.DataFrame(bundle["metrics"])
@@ -117,7 +205,6 @@ selected_model_name = st.sidebar.selectbox(
     help="Gaussian Naive Bayes is selected by default for highest clinical Recall."
 )
 
-# Jury-Impression Feature: Live Decision Threshold Tuning
 threshold = st.sidebar.slider(
     "Screening Decision Threshold",
     min_value=0.20, max_value=0.80, value=0.50, step=0.05,
@@ -184,7 +271,6 @@ with tab_screen:
         "Enter **0** for *Total Past Pregnancies* if never pregnant."
     )
 
-    # Jury-Impression Feature: One-Click Demo Presets
     presets = {
         "Default Sample": {
             "Pregnancies": "2", "Glucose": "138", "BloodPressure": "72", "SkinThickness": "30",
@@ -239,8 +325,7 @@ with tab_screen:
             st.stop()
 
         row = pd.DataFrame([parsed])[bundle["features"]]
-        # Safe median imputation (avoids scikit-learn SimpleImputer _fill_dtype version mismatch)
-        row_imp = row.fillna(dict(zip(bundle["features"], bundle["imputer"].statistics_)))
+        row_imp = row.fillna(bundle["medians"])
         X_in = bundle["scaler"].transform(row_imp)
 
         clf = models[selected_model_name]
@@ -264,7 +349,6 @@ with tab_screen:
                     Recommendation: Continue routine annual screening and preventive lifestyle guidance.</p>
                 </div>""", unsafe_allow_html=True)
 
-            # Downloadable Screening Summary Report
             report_df = pd.DataFrame([{
                 **parsed,
                 "Active_Model": selected_model_name,
@@ -303,7 +387,6 @@ with tab_screen:
             )
             st.plotly_chart(gauge, use_container_width=True)
 
-        # Jury-Impression Feature: Multi-Model Live Consensus Table
         st.markdown("#### Multi-Model Consensus for This Patient")
         consensus_rows = []
         for m_name, m_obj in models.items():
